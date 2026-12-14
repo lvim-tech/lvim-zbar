@@ -61,14 +61,23 @@ use zellij_tile::prelude::*;
 
 const TICK: f64 = 2.0;
 
-/// The prefix (tmux mode) gives up after this long without an action, and every action inside
-/// it starts the count again — so j j j walks the tabs at any pace, and a prefix pressed by
+/// The prefix (tmux mode) gives up after `prefix_timeout_ms` without an action, and every action
+/// inside it starts the count again — so j j j walks the tabs at any pace, and a prefix pressed by
 /// mistake does not sit there waiting for Esc. Counted in PREFIX_POLL steps rather than read off
 /// a clock: the steps are what the plugin is woken for anyway.
-const PREFIX_TIMEOUT: f64 = 2.0;
-/// How often the prefix countdown is checked. Also how the Timer event that carries it is told
-/// apart from the 2-second sampling tick: zellij hands back the duration that was asked for.
+///
+/// Set on the HINTS bar in the layout, `prefix_timeout_ms "2000"`; 0 turns it off. Not on the
+/// status bar: that one is loaded with no configuration on purpose, because the url-addressed
+/// keybind pipes (`R`, `o`) match only a configuration-less instance. This is the default when
+/// the hints bar names no value.
+const PREFIX_TIMEOUT_MS: u32 = 2000;
+/// How often the prefix countdown is checked, in the seconds zellij's set_timeout takes.
 const PREFIX_POLL: f64 = 0.25;
+/// A Timer event shorter than this is a prefix poll, a longer one the sampling tick. zellij does
+/// not hand back the duration that was asked for but the time it measured (0.2503…, 2.0011…), so
+/// the two are told apart by which side of the midpoint they land on, never by equality. Taken
+/// for the sampling tick, a poll would start a second sampling chain every time it fired.
+const TIMER_SPLIT: f64 = (PREFIX_POLL + TICK) / 2.0;
 // Resolved by the host shell (run via `sh -c`), so it is portable and carries no
 // hardcoded username. The widget scripts live under the zellij config dir.
 const SCRIPTS: &str = "${ZELLIJ_CONFIG_DIR:-$HOME/.config/zellij}/scripts";
@@ -97,6 +106,8 @@ struct State {
     // start a second one and the steps would be counted twice as fast.
     prefix_left: u32,
     prefix_polling: bool,
+    // Milliseconds; 0 = no countdown in this instance. Only the hints bar ever has one.
+    prefix_timeout_ms: u32,
     // The pane layout as of the last PaneUpdate, without titles: a program that rewrites its
     // pane title every second must not count as an action, or the prefix would never expire.
     pane_shape: Vec<PaneSpot>,
@@ -188,6 +199,12 @@ impl ZellijPlugin for State {
         // the url-addressed keybind pipes match — is the status bar.
         if configuration.get("bar").map(String::as_str) == Some("hints") {
             self.role = Role::Hints;
+            // A value that does not parse is treated as absent rather than as 0: a typo in the
+            // layout should not quietly switch the countdown off.
+            self.prefix_timeout_ms = configuration
+                .get("prefix_timeout_ms")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(PREFIX_TIMEOUT_MS);
         }
         self.own_id = get_plugin_ids().plugin_id;
         request_permission(&[
@@ -206,9 +223,9 @@ impl ZellijPlugin for State {
             EventType::PermissionRequestResult,
             EventType::InterceptedKeyPress,
         ];
-        // The prefix countdown is the status bar's alone: every instance would otherwise poll,
-        // and all of them would switch the mode back at once.
-        if self.role == Role::Status {
+        // The prefix countdown is the hints bar's alone (see PREFIX_TIMEOUT_MS): every instance
+        // would otherwise poll, and all of them would switch the mode back at once.
+        if self.prefix_timeout_ms > 0 {
             events.push(EventType::PaneUpdate);
         }
         // Only the bar that draws tabs has anything to click. The subscription
@@ -291,7 +308,7 @@ impl ZellijPlugin for State {
                 }
                 false
             }
-            Event::Timer(secs) if (secs - PREFIX_POLL).abs() < 1e-6 => {
+            Event::Timer(secs) if secs < TIMER_SPLIT => {
                 self.prefix_poll();
                 false
             }
@@ -789,12 +806,14 @@ impl State {
         );
     }
 
-    /// Something happened: if the prefix is up, give it a fresh PREFIX_TIMEOUT.
+    /// Something happened: if the prefix is up, give it a fresh `prefix_timeout_ms`.
     fn prefix_activity(&mut self) {
-        if self.role != Role::Status || self.mode_info.mode != InputMode::Tmux {
+        if self.prefix_timeout_ms == 0 || self.mode_info.mode != InputMode::Tmux {
             return;
         }
-        self.prefix_left = (PREFIX_TIMEOUT / PREFIX_POLL).round() as u32;
+        // Rounded up, and at least one step: 100 ms still waits one poll rather than none.
+        let poll_ms = (PREFIX_POLL * 1000.0) as u32;
+        self.prefix_left = self.prefix_timeout_ms.div_ceil(poll_ms).max(1);
         if !self.prefix_polling {
             self.prefix_polling = true;
             set_timeout(PREFIX_POLL);
