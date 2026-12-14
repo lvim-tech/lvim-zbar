@@ -60,6 +60,15 @@ use zellij_tile::prelude::actions::{Action, SearchDirection, SearchOption};
 use zellij_tile::prelude::*;
 
 const TICK: f64 = 2.0;
+
+/// The prefix (tmux mode) gives up after this long without an action, and every action inside
+/// it starts the count again — so j j j walks the tabs at any pace, and a prefix pressed by
+/// mistake does not sit there waiting for Esc. Counted in PREFIX_POLL steps rather than read off
+/// a clock: the steps are what the plugin is woken for anyway.
+const PREFIX_TIMEOUT: f64 = 2.0;
+/// How often the prefix countdown is checked. Also how the Timer event that carries it is told
+/// apart from the 2-second sampling tick: zellij hands back the duration that was asked for.
+const PREFIX_POLL: f64 = 0.25;
 // Resolved by the host shell (run via `sh -c`), so it is portable and carries no
 // hardcoded username. The widget scripts live under the zellij config dir.
 const SCRIPTS: &str = "${ZELLIJ_CONFIG_DIR:-$HOME/.config/zellij}/scripts";
@@ -83,6 +92,14 @@ enum Role {
 struct State {
     mode_info: ModeInfo,
     tabs: Vec<TabInfo>,
+    // The prefix countdown: PREFIX_POLL steps left before the prefix is left for normal mode,
+    // and whether a poll is already scheduled — exactly one chain may run, or a reset would
+    // start a second one and the steps would be counted twice as fast.
+    prefix_left: u32,
+    prefix_polling: bool,
+    // The pane layout as of the last PaneUpdate, without titles: a program that rewrites its
+    // pane title every second must not count as an action, or the prefix would never expire.
+    pane_shape: Vec<PaneSpot>,
     cpu: String,
     mem: String,
     online: String,
@@ -189,6 +206,11 @@ impl ZellijPlugin for State {
             EventType::PermissionRequestResult,
             EventType::InterceptedKeyPress,
         ];
+        // The prefix countdown is the status bar's alone: every instance would otherwise poll,
+        // and all of them would switch the mode back at once.
+        if self.role == Role::Status {
+            events.push(EventType::PaneUpdate);
+        }
         // Only the bar that draws tabs has anything to click. The subscription
         // is narrowed rather than filtered in the handler because Mouse covers
         // Hover too, which fires on every pointer movement across the pane: the
@@ -231,7 +253,12 @@ impl ZellijPlugin for State {
                 let entering_tab_rename = mode_info.mode == InputMode::RenameTab
                     && self.mode_info.mode != InputMode::RenameTab;
                 let changed = self.mode_info != mode_info;
+                let entering_prefix = mode_info.mode == InputMode::Tmux
+                    && self.mode_info.mode != InputMode::Tmux;
                 self.mode_info = mode_info;
+                if entering_prefix {
+                    self.prefix_activity();
+                }
                 // zellij's rename buffer IS the tab's name (core appends and
                 // backspaces on it directly), so an auto-named tab would start
                 // the edit as "Tab #1" — not our "Tab N" display format. On
@@ -251,7 +278,22 @@ impl ZellijPlugin for State {
             Event::TabUpdate(tabs) => {
                 let changed = self.tabs != tabs;
                 self.tabs = tabs;
+                if changed {
+                    self.prefix_activity();
+                }
                 changed
+            }
+            Event::PaneUpdate(manifest) => {
+                let shape = pane_shape(&manifest);
+                if shape != self.pane_shape {
+                    self.pane_shape = shape;
+                    self.prefix_activity();
+                }
+                false
+            }
+            Event::Timer(secs) if (secs - PREFIX_POLL).abs() < 1e-6 => {
+                self.prefix_poll();
+                false
             }
             Event::Timer(_) => {
                 self.sample();
@@ -747,6 +789,34 @@ impl State {
         );
     }
 
+    /// Something happened: if the prefix is up, give it a fresh PREFIX_TIMEOUT.
+    fn prefix_activity(&mut self) {
+        if self.role != Role::Status || self.mode_info.mode != InputMode::Tmux {
+            return;
+        }
+        self.prefix_left = (PREFIX_TIMEOUT / PREFIX_POLL).round() as u32;
+        if !self.prefix_polling {
+            self.prefix_polling = true;
+            set_timeout(PREFIX_POLL);
+        }
+    }
+
+    /// One step of the countdown. The chain ends on its own once the prefix has been left by any
+    /// route — Esc, a bind that switches mode, or this.
+    fn prefix_poll(&mut self) {
+        if self.mode_info.mode != InputMode::Tmux {
+            self.prefix_polling = false;
+            return;
+        }
+        self.prefix_left = self.prefix_left.saturating_sub(1);
+        if self.prefix_left == 0 {
+            self.prefix_polling = false;
+            switch_to_input_mode(&InputMode::Normal);
+            return;
+        }
+        set_timeout(PREFIX_POLL);
+    }
+
     fn sample(&mut self) {
         run(&["sh", "-c", &format!("{}/cpu.sh", SCRIPTS)], "cpu");
         run(&["sh", "-c", &format!("{}/mem.sh", SCRIPTS)], "mem");
@@ -856,6 +926,35 @@ fn run(cmd: &[&str], id: &str) {
 
 // zellij auto-names tabs "Tab #<n>" (n is a running counter, not necessarily
 // position+1). Any such name counts as unnamed.
+/// One pane as far as the prefix countdown cares: tab, id, plugin?, x, y, columns, rows,
+/// focused?, floating?.
+type PaneSpot = (usize, u32, bool, usize, usize, usize, usize, bool, bool);
+
+/// Every pane's place and focus, titles left out (see `State::pane_shape`).
+fn pane_shape(manifest: &PaneManifest) -> Vec<PaneSpot> {
+    let mut shape: Vec<_> = manifest
+        .panes
+        .iter()
+        .flat_map(|(tab, panes)| {
+            panes.iter().map(move |p| {
+                (
+                    *tab,
+                    p.id,
+                    p.is_plugin,
+                    p.pane_x,
+                    p.pane_y,
+                    p.pane_columns,
+                    p.pane_rows,
+                    p.is_focused,
+                    p.is_floating,
+                )
+            })
+        })
+        .collect();
+    shape.sort_unstable();
+    shape
+}
+
 fn is_auto_tab_name(name: &str) -> bool {
     match name.strip_prefix("Tab #") {
         Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
